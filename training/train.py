@@ -1,160 +1,109 @@
 from __future__ import annotations
 
-import argparse
-import time
 from pathlib import Path
-from typing import List, Tuple
+import sys
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-
-from data.dataset_crpd_imgs import ToolWearSegmentationDataset, SegDatasetConfig  # entropy-cropping dataset
+import sys
+sys.path.insert(0, "/home/andrii/Documents/Smart_Manufacturing_Group_5_Project/Smart-Manufacturing-Project-Group-5")
+from data.dataset import ToolWearSegmentationDataset, make_image_mask_pairs
+from data.augmentations import SimpleSegAugment
 from model.unetpp import build_model
 from training.train_loop import fit, validate
-from utils import grouped_split_by_edge_id
 
 
-def list_pairs(images_dir: str | Path, masks_dir: str | Path) -> Tuple[List[str], List[str]]:
-    """
-    Pair images with masks by filename (same name in both folders).
-    Example:
-      images_dir/img_001.png
-      masks_dir/img_001.png
-    """
-    images_dir = Path(images_dir)
-    masks_dir = Path(masks_dir)
-
-    img_paths = sorted([p for p in images_dir.glob("*") if p.is_file()])
-    if not img_paths:
-        raise FileNotFoundError(f"No images found in: {images_dir}")
-
-    imgs: List[str] = []
-    msks: List[str] = []
-
-    for img_p in img_paths:
-        msk_p = masks_dir / img_p.name
-        if not msk_p.exists():
-            raise FileNotFoundError(f"Mask missing for image '{img_p.name}' (expected {msk_p})")
-        imgs.append(str(img_p))
-        msks.append(str(msk_p))
-
-    return imgs, msks
-
-
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train U-Net++ and evaluate on test split (grouped by edge_id).")
-
-    # data
-    p.add_argument("--images_dir", type=str, default="data/processed/images", help="Folder containing ALL images")
-    p.add_argument("--masks_dir", type=str, default="data/processed/masks", help="Folder containing ALL masks")
-    p.add_argument("--image_size", type=int, default=512, help="Crop size (square). Must match training setup.")
-    p.add_argument("--num_classes", type=int, default=6)
-
-    # split
-    p.add_argument("--train_ratio", type=float, default=0.8)
-    p.add_argument("--val_ratio", type=float, default=0.1)
-    p.add_argument("--test_ratio", type=float, default=0.1)
-    p.add_argument("--seed", type=int, default=42)
-
-    # model
-    p.add_argument("--encoder_name", type=str, default="efficientnet-b0")
-    p.add_argument("--encoder_weights", type=str, default="imagenet", help="'imagenet' or 'None'")
-
-    # training
-    p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--batch_size", type=int, default=4)
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--weight_decay", type=float, default=1e-4)
-    p.add_argument("--num_workers", type=int, default=4)
-
-    # outputs
-    p.add_argument("--outputs_dir", type=str, default="outpiuts")  # keep your current folder name
-    p.add_argument("--run_name", type=str, default=None)
-
-    return p.parse_args()
-
+def take(lst, idxs):
+    return [lst[i] for i in idxs]
 
 def main() -> None:
-    args = parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    # 1) Config
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        print(f"Using GPU: {torch.cuda.get_device_name(0)}")
+    else:
+        print("Using CPU")
 
-    # 1) Load all pairs
-    all_imgs, all_msks = list_pairs(args.images_dir, args.masks_dir)
+    images_dir = "/home/andrii/Documents/Smart_Manufacturing_Group_5_Project/Data/images"
 
-    # 2) Split by edge_id (no leakage across angles of same edge)
-    splits = grouped_split_by_edge_id(
-        all_imgs,
-        all_msks,
-        train_ratio=args.train_ratio,
-        val_ratio=args.val_ratio,
-        test_ratio=args.test_ratio,
-        seed=args.seed,
-    )
-    train_imgs, train_msks = splits["train"]
-    val_imgs, val_msks = splits["val"]
-    test_imgs, test_msks = splits["test"]
+    masks_dir = "/home/andrii/Documents/Smart_Manufacturing_Group_5_Project/Data/seg_masks"
 
-    print("Split sizes (images):")
-    print(f"  train: {len(train_imgs)}")
-    print(f"  val:   {len(val_imgs)}")
-    print(f"  test:  {len(test_imgs)}")
+    num_classes = 3  
+    batch_size = 6
+    num_epochs = 30
+    learning_rate = 0.001
 
-    # 3) Datasets / loaders (entropy crop -> fixed size)
-    ds_cfg = SegDatasetConfig(
-        image_size=(args.image_size, args.image_size),
-        num_classes=args.num_classes,
-        background_id=0,
-        normalize=True,
-    )
+    # 2) Make pairs
+    imgs, masks = make_image_mask_pairs(images_dir, mask_dir=masks_dir)
 
-    train_ds = ToolWearSegmentationDataset(train_imgs, train_msks, ds_cfg)
-    val_ds = ToolWearSegmentationDataset(val_imgs, val_msks, ds_cfg)
-    test_ds = ToolWearSegmentationDataset(test_imgs, test_msks, ds_cfg)
+    # 3) Split by indices (so each split can have its own transform)
+    splits = (0.7, 0.15, 0.15)
+    seed = 42
 
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=device.startswith("cuda"),
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=device.startswith("cuda"),
-    )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=device.startswith("cuda"),
+    n = len(imgs)
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(n, generator=g).tolist()
+
+    n_train = int(splits[0] * n)
+    n_val   = int(splits[1] * n)
+
+    train_idx = perm[:n_train]
+    val_idx   = perm[n_train:n_train + n_val]
+    test_idx  = perm[n_train + n_val:]
+
+    train_tf = SimpleSegAugment()  # make this your rotation/jitter/gamma/noise/blur
+
+    train_ds = ToolWearSegmentationDataset(
+        take(imgs, train_idx),
+        take(masks, train_idx),
+        transform=train_tf,
+        repeat=10,      
     )
 
+    val_ds = ToolWearSegmentationDataset(
+        take(imgs, val_idx),
+        take(masks, val_idx),
+        transform=None
+    )
+
+    test_ds = ToolWearSegmentationDataset(
+        take(imgs, test_idx),
+        take(masks, test_idx),
+        transform=None
+    )
+
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False)
+    test_loader  = DataLoader(test_ds,  batch_size=batch_size, shuffle=False)
+    """
+    imgs, masks = make_image_mask_pairs(images_dir, mask_dir=masks_dir)
+    dataset = ToolWearSegmentationDataset(imgs, masks, normalize=True)
+
+    # 3) Split into train/val/test
+    splits = (0.7,0.15,0.15)
+
+    train_ds, val_ds, test_ds = random_split(dataset, [int(splits[0]*len(dataset)), int(splits[1]*len(dataset)), len(dataset) - int(splits[0]*len(dataset)) - int(splits[1]*len(dataset))], generator=torch.Generator().manual_seed(42))
+
+    train_loader = DataLoader(train_ds,batch_size=batch_size,shuffle=True)
+    val_loader = DataLoader(val_ds,batch_size=batch_size,shuffle=False)
+    test_loader = DataLoader(test_ds,batch_size=batch_size,shuffle=False)
+    """
     # 4) Build model
-    enc_w = None if args.encoder_weights.lower() == "none" else args.encoder_weights
-    model = build_model(
-        num_classes=args.num_classes,
-        encoder_name=args.encoder_name,
-        encoder_weights=enc_w,
-        in_channels=3,
-    ).to(device)
+    model = build_model(num_classes= num_classes, in_channels=3).to(device)
 
     # 5) Loss/optimizer
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-
-    scaler = torch.cuda.amp.GradScaler() if device.startswith("cuda") else None
+    weights = torch.tensor([1.0, 2.0, 20.0], device=device)
+    criterion = nn.CrossEntropyLoss(weight=weights)
+    
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
     # 6) Outputs
-    run_name = args.run_name or time.strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = Path(args.outputs_dir) / run_name
+    run_name = "Unetpp_pretrained"
+    run_dir = Path("/home/andrii/Documents/Smart_Manufacturing_Group_5_Project/model") / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # 7) Train with val each epoch (saves best.pt + last.pt)
     fit(
         model=model,
         train_loader=train_loader,
@@ -162,10 +111,9 @@ def main() -> None:
         optimizer=optimizer,
         criterion=criterion,
         device=device,
-        num_classes=args.num_classes,
-        epochs=args.epochs,
+        num_classes=num_classes,
+        epochs=num_epochs,
         run_dir=run_dir,
-        scaler=scaler,
         scheduler=None,
     )
 
@@ -182,7 +130,7 @@ def main() -> None:
         loader=test_loader,
         criterion=criterion,
         device=device,
-        num_classes=args.num_classes,
+        num_classes=3,
     )
 
     print("\n=== TEST RESULTS (best.pt) ===")
